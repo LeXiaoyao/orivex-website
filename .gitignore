@@ -1,0 +1,13 @@
+node_modules
+dist
+dist-ssr
+*.local
+.DS_Store
+
+# Internal audit charters, copy specs & brand working drafts (kept local only)
+docs/AUDIT_CHARTER.md
+docs/website-copy-spec.md
+/docs/
+brand/codex-concepts/CODEX_BRIEF.md
+brand/codex-concepts/codex_report.md
+/brand/

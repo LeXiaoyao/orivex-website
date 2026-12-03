@@ -62,14 +62,14 @@ export function HomePage() {
               </Link>
             </div>
 
-            {/* Direct Link to Live Audio Streaming ASR Showcase */}
+            {/* Direct Link to Live 6-Scenario Audio Showcase */}
             <div className="mt-8">
               <Link
                 to="/products/voice"
                 className="inline-flex items-center gap-2 text-xs sm:text-sm font-medium text-slate-400 transition-colors hover:text-[#22D3EE]"
               >
-                <Play className="h-3.5 w-3.5 text-[#22D3EE] fill-current" />
-                <span>体验 ORIVEX Voice 有声实时 ASR 与 AI 策略演练</span>
+                <Play className="h-3.5 w-3.5 text-[#22D3EE] fill-current shrink-0" />
+                <span>体验 6 大复杂外呼实战 · 24kHz 真人音色克隆与 AI 实时策略演练</span>
               </Link>
             </div>
           </div>

@@ -33,5 +33,55 @@
     "file": "audio/demo/p3.mp3",
     "durationMs": 10636,
     "voiceRole": "ORIVEX AI 克隆女声 · 专业温和"
+  },
+  "b1": {
+    "file": "audio/demo/b1.mp3",
+    "durationMs": 10918,
+    "voiceRole": "ORIVEX AI 克隆女声 · 专业温和"
+  },
+  "b2": {
+    "file": "audio/demo/b2.mp3",
+    "durationMs": 6742,
+    "voiceRole": "模拟高敏客户克隆男声 · 强打断"
+  },
+  "b3": {
+    "file": "audio/demo/b3.mp3",
+    "durationMs": 15421,
+    "voiceRole": "ORIVEX AI 克隆女声 · 降火安抚"
+  },
+  "v1": {
+    "file": "audio/demo/v1.mp3",
+    "durationMs": 5270,
+    "voiceRole": "模拟手机来电助理 · 留言应答"
+  },
+  "v2": {
+    "file": "audio/demo/v2.mp3",
+    "durationMs": 3615,
+    "voiceRole": "ORIVEX AI 克隆女声 · 秒级止损"
+  },
+  "m1": {
+    "file": "audio/demo/m1.mp3",
+    "durationMs": 7480,
+    "voiceRole": "模拟已还客户克隆男声 · 跨通质疑"
+  },
+  "m2": {
+    "file": "audio/demo/m2.mp3",
+    "durationMs": 15324,
+    "voiceRole": "ORIVEX AI 克隆女声 · 实时查账"
+  },
+  "w1": {
+    "file": "audio/demo/w1.mp3",
+    "durationMs": 8714,
+    "voiceRole": "模拟博弈客户克隆女声 · 极限压价"
+  },
+  "w2": {
+    "file": "audio/demo/w2.mp3",
+    "durationMs": 28023,
+    "voiceRole": "ORIVEX AI 克隆女声 · 政策硬锁反制"
+  },
+  "w3": {
+    "file": "audio/demo/w3.mp3",
+    "durationMs": 8975,
+    "voiceRole": "模拟博弈客户克隆女声 · 转向务实"
   }
 }

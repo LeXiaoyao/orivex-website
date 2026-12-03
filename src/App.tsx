@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 import { HashRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { Navbar } from './components/Navbar'
 import { Footer } from './components/Footer'
-import type { LogoVariant } from './components/OrivexLogo'
 import { HomePage } from './pages/HomePage'
 import { ProductsPage } from './pages/ProductsPage'
 import { ProductDetailPage } from './pages/ProductDetailPage'
@@ -20,14 +19,13 @@ function ScrollToTop() {
 }
 
 export function App() {
-  const [logoVariant, setLogoVariant] = useState<LogoVariant>('v2')
   const [viModalOpen, setViModalOpen] = useState(false)
 
   return (
     <HashRouter>
       <ScrollToTop />
       <div className="min-h-screen flex flex-col bg-[#04070F]">
-        <Navbar logoVariant={logoVariant} />
+        <Navbar />
 
         <main className="flex-1">
           <Routes>
@@ -42,12 +40,7 @@ export function App() {
           </Routes>
         </main>
 
-        <Footer
-          logoVariant={logoVariant}
-          onChangeLogoVariant={setLogoVariant}
-          viModalOpen={viModalOpen}
-          onSetViModalOpen={setViModalOpen}
-        />
+        <Footer viModalOpen={viModalOpen} onSetViModalOpen={setViModalOpen} />
       </div>
     </HashRouter>
   )

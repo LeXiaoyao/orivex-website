@@ -11,14 +11,14 @@ export function AboutPage({ onOpenViModal }: AboutPageProps) {
 
   return (
     <div className="keynote-page-enter">
-      {/* Dark Brand Hero featuring Codex V2 Monogram */}
+      {/* Dark Brand Hero featuring Official ORIVEX Monogram */}
       <section className="relative overflow-hidden bg-[#04070F] pt-36 pb-24 lg:pt-44 lg:pb-32 text-white">
         <div className="pointer-events-none absolute inset-0 studio-grid-dark" aria-hidden="true" />
         <div className="relative mx-auto max-w-5xl px-5 sm:px-8 text-center">
           <div className="mx-auto max-w-md rounded-3xl border border-white/10 bg-[#020514] p-8 sm:p-10 shadow-[0_28px_80px_-28px_rgba(37,99,235,0.4)]">
             <img
               src={monogramSrc}
-              alt="ORIVEX INC. V2 品牌主标"
+              alt="ORIVEX INC. 八角矩力官方主标"
               className="mx-auto max-h-44 sm:max-h-52 w-auto object-contain"
             />
           </div>
@@ -86,7 +86,7 @@ export function AboutPage({ onOpenViModal }: AboutPageProps) {
                 className="inline-flex items-center justify-center gap-2 rounded-full border border-slate-300 bg-white px-7 py-3.5 text-sm font-medium text-slate-700 transition-colors hover:border-slate-400 hover:text-slate-950 cursor-pointer"
               >
                 <Palette className="h-4 w-4 text-[#2563EB]" />
-                <span>查看品牌 VI 档案</span>
+                <span>查看品牌 VI 规范</span>
               </button>
             </div>
           </div>

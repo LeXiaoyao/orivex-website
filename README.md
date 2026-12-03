@@ -8,7 +8,7 @@ Official corporate website for **ORIVEX (`ORIVEX INC.`)** — **上海原点矩�
 
 - **Framework**: React 19 + TypeScript 5 + Vite 6 + React Router (`HashRouter`)
 - **Styling**: Tailwind CSS v4 (zero external font requests, air-gapped & intranet resilient)
-- **Brand System**: Locked primary **V2 Octagonal Matrix Monogram** SVG + Browser Favicon
+- **Brand System**: Official **Octagonal Matrix Monogram** SVG + Browser Favicon & Brand Guidelines
 - **Interactive Experience**: 24kHz studio cloned-voice playback + real-time Web Audio FFT waveform & audio-synced streaming ASR strategy stage
 
 ## Local Development

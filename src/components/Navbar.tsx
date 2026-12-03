@@ -2,13 +2,9 @@ import { useEffect, useState } from 'react'
 import { Link, NavLink, useLocation } from 'react-router-dom'
 import { Menu, X } from 'lucide-react'
 import { NAV_LINKS } from '../data/keynoteContent'
-import { OrivexLogo, type LogoVariant } from './OrivexLogo'
+import { OrivexLogo } from './OrivexLogo'
 
-interface NavbarProps {
-  logoVariant: LogoVariant
-}
-
-export function Navbar({ logoVariant }: NavbarProps) {
+export function Navbar() {
   const [scrolled, setScrolled] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
   const location = useLocation()
@@ -54,13 +50,13 @@ export function Navbar({ logoVariant }: NavbarProps) {
       >
         <div className="mx-auto max-w-7xl px-5 sm:px-8">
           <div className="flex h-[72px] items-center justify-between gap-6">
-            {/* Brand Logo — V2 Locked Primary */}
+            {/* Official ORIVEX Brand Logo */}
             <Link
               to="/"
               className="shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] rounded-lg"
               aria-label="ORIVEX 首页"
             >
-              <OrivexLogo variant={logoVariant} theme="dark" size="md" showTrademarkPill />
+              <OrivexLogo theme="dark" size="md" showTrademarkPill />
             </Link>
 
             {/* Minimal Center Desktop Nav */}

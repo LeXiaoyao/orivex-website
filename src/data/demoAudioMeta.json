@@ -1,0 +1,37 @@
+{
+  "n1": {
+    "file": "audio/demo/n1.mp3",
+    "durationMs": 8013,
+    "voiceRole": "ORIVEX AI 克隆女声 · 专业温和"
+  },
+  "n2": {
+    "file": "audio/demo/n2.mp3",
+    "durationMs": 8387,
+    "voiceRole": "模拟客户克隆男声 · 自然口语"
+  },
+  "n3": {
+    "file": "audio/demo/n3.mp3",
+    "durationMs": 17758,
+    "voiceRole": "ORIVEX AI 克隆女声 · 专业温和"
+  },
+  "n4": {
+    "file": "audio/demo/n4.mp3",
+    "durationMs": 6458,
+    "voiceRole": "模拟客户克隆男声 · 自然口语"
+  },
+  "p1": {
+    "file": "audio/demo/p1.mp3",
+    "durationMs": 3264,
+    "voiceRole": "ORIVEX AI 克隆女声 · 专业温和"
+  },
+  "p2": {
+    "file": "audio/demo/p2.mp3",
+    "durationMs": 8487,
+    "voiceRole": "模拟第三方克隆男声 · 急促追问"
+  },
+  "p3": {
+    "file": "audio/demo/p3.mp3",
+    "durationMs": 10636,
+    "voiceRole": "ORIVEX AI 克隆女声 · 专业温和"
+  }
+}

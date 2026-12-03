@@ -13,6 +13,17 @@ import {
   Lock,
   Unlock,
 } from 'lucide-react'
+import demoAudioMetaJson from '../data/demoAudioMeta.json'
+
+type TurnAudioId = keyof typeof demoAudioMetaJson
+
+interface AudioMetaItem {
+  file: string
+  durationMs: number
+  voiceRole: string
+}
+
+const DEMO_AUDIO_META: Record<TurnAudioId, AudioMetaItem> = demoAudioMetaJson
 
 interface StrategyCard {
   label: string
@@ -21,11 +32,10 @@ interface StrategyCard {
 }
 
 interface DemoTurn {
-  id: string
+  id: TurnAudioId
   speaker: 'AI' | 'CUSTOMER'
   text: string
   keywords?: string[]
-  // State updates triggered once this turn's ASR finishes streaming
   analysisUpdate?: {
     willingnessPct: number
     willingnessLabel: string
@@ -215,10 +225,12 @@ const SCENARIOS: LiveScenario[] = [
 ]
 
 type WavePhase = 'idle' | 'customer' | 'thinking' | 'ai' | 'shield'
+type PlaybackState = 'idle' | 'playing' | 'paused' | 'completed'
 
 interface RenderedTurn {
-  id: string
+  id: TurnAudioId
   speaker: 'AI' | 'CUSTOMER'
+  voiceRole: string
   streamedText: string
   isStreaming: boolean
   triggeredKeywords: string[]
@@ -245,8 +257,7 @@ function renderHighlightedText(text: string, keywords: string[]) {
 
 export function LiveVoiceCopilotStage() {
   const [scenarioIdx, setScenarioIdx] = useState(0)
-  const [isPlaying, setIsPlaying] = useState(false)
-  const [isCompleted, setIsCompleted] = useState(false)
+  const [playbackState, setPlaybackState] = useState<PlaybackState>('idle')
   const [soundEnabled, setSoundEnabled] = useState(true)
   const [wavePhase, setWavePhase] = useState<WavePhase>('idle')
   const [renderedTurns, setRenderedTurns] = useState<RenderedTurn[]>([])
@@ -263,114 +274,175 @@ export function LiveVoiceCopilotStage() {
   const [strategyStreaming, setStrategyStreaming] = useState(false)
   const [strategyCards, setStrategyCards] = useState<StrategyCard[]>([])
 
-  const runTokenRef = useRef(0)
-  const soundEnabledRef = useRef(soundEnabled)
+  // Audio & Web Audio FFT refs (single reused HTMLAudioElement wired ONCE to AnalyserNode)
+  const audioRef = useRef<HTMLAudioElement | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
+  const mediaSourceWiredRef = useRef(false)
+  const analyserRef = useRef<AnalyserNode | null>(null)
+  const freqDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null)
+  const preloadedUrlsRef = useRef<Set<string>>(new Set())
+
+  // Playback lifecycle & pause/resume synchronization refs
+  const runTokenRef = useRef(0)
+  const isPausedRef = useRef(false)
+  const soundEnabledRef = useRef(soundEnabled)
+  const playbackStateRef = useRef<PlaybackState>(playbackState)
+  const usingFallbackTimerRef = useRef(false)
+  const resumeResolversRef = useRef<(() => void)[]>([])
+  const activeTurnCleanupRef = useRef<(() => void) | null>(null)
+
   const transcriptBoxRef = useRef<HTMLDivElement>(null)
   const barsRef = useRef<(HTMLDivElement | null)[]>([])
 
   soundEnabledRef.current = soundEnabled
+  playbackStateRef.current = playbackState
   const scenario = SCENARIOS[scenarioIdx]
 
-  // Subtle Web Audio synthesizer for futuristic UI cues (100% browser native, zero network)
-  const playCue = useCallback((type: 'connect' | 'trigger' | 'strategy' | 'shield') => {
-    if (!soundEnabledRef.current) return
-    try {
-      const AudioContextCtor =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-      if (!AudioContextCtor) return
-      if (!audioCtxRef.current) {
-        audioCtxRef.current = new AudioContextCtor()
-      }
-      const ctx = audioCtxRef.current
-      if (ctx.state === 'suspended') {
-        void ctx.resume()
-      }
-      const now = ctx.currentTime
-
-      const playTone = (freq: number, start: number, dur: number, vol = 0.045, wave: OscillatorType = 'sine') => {
-        const osc = ctx.createOscillator()
-        const gain = ctx.createGain()
-        osc.type = wave
-        osc.frequency.setValueAtTime(freq, start)
-        gain.gain.setValueAtTime(0.0001, start)
-        gain.gain.exponentialRampToValueAtTime(vol, start + 0.025)
-        gain.gain.exponentialRampToValueAtTime(0.0001, start + dur)
-        osc.connect(gain)
-        gain.connect(ctx.destination)
-        osc.start(start)
-        osc.stop(start + dur + 0.02)
-      }
-
-      if (type === 'connect') {
-        playTone(523.25, now, 0.16, 0.04)
-        playTone(783.99, now + 0.1, 0.22, 0.04)
-      } else if (type === 'trigger') {
-        playTone(987.77, now, 0.14, 0.032, 'triangle')
-      } else if (type === 'strategy') {
-        playTone(440, now, 0.24, 0.035)
-        playTone(659.25, now + 0.06, 0.28, 0.035)
-      } else if (type === 'shield') {
-        playTone(349.23, now, 0.16, 0.05, 'triangle')
-        playTone(233.08, now + 0.14, 0.28, 0.05, 'triangle')
-      }
-    } catch {
-      // Gracefully ignore audio restrictions
+  // Lazily create & wire single HTMLAudioElement -> AnalyserNode -> AudioContext.destination ONCE
+  const ensureAudioGraph = useCallback(() => {
+    if (!audioRef.current && typeof Audio !== 'undefined') {
+      const el = new Audio()
+      el.preload = 'auto'
+      el.crossOrigin = 'anonymous'
+      audioRef.current = el
     }
-  }, [])
 
-  const stopSpeech = useCallback(() => {
-    try {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel()
-      }
-    } catch {
-      // Ignore unsupported environments
-    }
-  }, [])
+    const AudioContextCtor =
+      typeof window !== 'undefined'
+        ? window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        : undefined
 
-  const speakUtterance = useCallback((text: string, speaker: 'AI' | 'CUSTOMER'): Promise<void> => {
-    return new Promise((resolve) => {
-      if (!soundEnabledRef.current || typeof window === 'undefined' || !('speechSynthesis' in window)) {
-        resolve()
-        return
-      }
+    if (AudioContextCtor && !audioCtxRef.current) {
       try {
-        window.speechSynthesis.cancel()
-        const utter = new SpeechSynthesisUtterance(text)
-        utter.lang = 'zh-CN'
-        utter.rate = speaker === 'AI' ? 1.08 : 1.02
-        utter.pitch = speaker === 'AI' ? 1.04 : 0.88
-        utter.volume = 0.92
-        const voices = window.speechSynthesis.getVoices()
-        const zhVoice =
-          voices.find((v) => v.lang.toLowerCase().includes('zh-cn')) ??
-          voices.find((v) => v.lang.toLowerCase().startsWith('zh'))
-        if (zhVoice) utter.voice = zhVoice
-
-        let settled = false
-        const done = () => {
-          if (settled) return
-          settled = true
-          resolve()
-        }
-        utter.onend = done
-        utter.onerror = done
-        window.speechSynthesis.speak(utter)
-        // Safety ceiling so playback never hangs if browser blocks TTS callback
-        window.setTimeout(done, Math.max(2200, text.length * 195))
+        audioCtxRef.current = new AudioContextCtor()
       } catch {
-        resolve()
+        // Ignore if AudioContext cannot be constructed
       }
-    })
+    }
+
+    const ctx = audioCtxRef.current
+    const audio = audioRef.current
+
+    if (ctx && audio && !mediaSourceWiredRef.current) {
+      try {
+        const source = ctx.createMediaElementSource(audio)
+        const analyser = ctx.createAnalyser()
+        analyser.fftSize = 128
+        analyser.smoothingTimeConstant = 0.78
+        source.connect(analyser)
+        analyser.connect(ctx.destination)
+        analyserRef.current = analyser
+        freqDataRef.current = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount))
+        mediaSourceWiredRef.current = true
+      } catch {
+        // Fallback smoothly if MediaElementSource cannot attach
+      }
+    }
+
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {})
+    }
+
+    return { audio: audioRef.current, ctx: audioCtxRef.current }
+  }, [])
+
+  // Preload scenario MP3 clips gently so turn transitions have minimal gap
+  useEffect(() => {
+    if (typeof Audio === 'undefined') return
+    for (const turn of scenario.turns) {
+      const url = `${import.meta.env.BASE_URL}${DEMO_AUDIO_META[turn.id].file}`
+      if (preloadedUrlsRef.current.has(url)) continue
+      preloadedUrlsRef.current.add(url)
+      try {
+        const preloader = new Audio()
+        preloader.preload = 'auto'
+        preloader.src = url
+        preloader.load()
+      } catch {
+        // Ignore preload restrictions
+      }
+    }
+  }, [scenario])
+
+  // Subtle tasteful Web Audio chimes (strictly gain <= 0.035 so never overpowering cloned voices)
+  const playCue = useCallback(
+    (type: 'connect' | 'trigger' | 'strategy' | 'shield') => {
+      if (!soundEnabledRef.current) return
+      try {
+        const { ctx } = ensureAudioGraph()
+        if (!ctx) return
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {})
+        }
+        const now = ctx.currentTime
+
+        const playTone = (
+          freq: number,
+          start: number,
+          dur: number,
+          vol = 0.028,
+          wave: OscillatorType = 'sine'
+        ) => {
+          const safeVol = Math.min(0.034, vol)
+          const osc = ctx.createOscillator()
+          const gain = ctx.createGain()
+          osc.type = wave
+          osc.frequency.setValueAtTime(freq, start)
+          gain.gain.setValueAtTime(0.0001, start)
+          gain.gain.exponentialRampToValueAtTime(safeVol, start + 0.02)
+          gain.gain.exponentialRampToValueAtTime(0.0001, start + dur)
+          osc.connect(gain)
+          gain.connect(ctx.destination)
+          osc.start(start)
+          osc.stop(start + dur + 0.02)
+        }
+
+        if (type === 'connect') {
+          playTone(523.25, now, 0.14, 0.026)
+          playTone(783.99, now + 0.09, 0.2, 0.026)
+        } else if (type === 'trigger') {
+          playTone(987.77, now, 0.12, 0.022, 'triangle')
+        } else if (type === 'strategy') {
+          playTone(440, now, 0.22, 0.028)
+          playTone(659.25, now + 0.06, 0.26, 0.028)
+        } else if (type === 'shield') {
+          playTone(349.23, now, 0.16, 0.032, 'triangle')
+          playTone(233.08, now + 0.13, 0.26, 0.032, 'triangle')
+        }
+      } catch {
+        // Gracefully ignore audio restrictions
+      }
+    },
+    [ensureAudioGraph]
+  )
+
+  const flushResumeWaiters = useCallback(() => {
+    const waiters = resumeResolversRef.current.splice(0, resumeResolversRef.current.length)
+    for (const fn of waiters) fn()
   }, [])
 
   const resetState = useCallback(() => {
     runTokenRef.current += 1
-    stopSpeech()
-    setIsPlaying(false)
-    setIsCompleted(false)
+    isPausedRef.current = false
+    usingFallbackTimerRef.current = false
+    flushResumeWaiters()
+
+    if (activeTurnCleanupRef.current) {
+      activeTurnCleanupRef.current()
+      activeTurnCleanupRef.current = null
+    }
+
+    if (audioRef.current) {
+      try {
+        audioRef.current.pause()
+        audioRef.current.currentTime = 0
+      } catch {
+        // Ignore if audio hasn't loaded metadata yet
+      }
+    }
+
+    setPlaybackState('idle')
     setWavePhase('idle')
     setRenderedTurns([])
     setDetectedKeywords([])
@@ -383,18 +455,34 @@ export function LiveVoiceCopilotStage() {
     setStrategyText('')
     setStrategyStreaming(false)
     setStrategyCards([])
-  }, [stopSpeech])
+  }, [flushResumeWaiters])
 
-  // Clean up on unmount
+  // Clean teardown on unmount or route switch
   useEffect(() => {
     return () => {
       runTokenRef.current += 1
-      stopSpeech()
+      isPausedRef.current = false
+      flushResumeWaiters()
+      if (activeTurnCleanupRef.current) {
+        activeTurnCleanupRef.current()
+        activeTurnCleanupRef.current = null
+      }
+      if (audioRef.current) {
+        try {
+          audioRef.current.pause()
+          audioRef.current.removeAttribute('src')
+          audioRef.current.load()
+        } catch {
+          // Ignore teardown errors
+        }
+      }
       if (audioCtxRef.current) {
         void audioCtxRef.current.close().catch(() => {})
+        audioCtxRef.current = null
+        mediaSourceWiredRef.current = false
       }
     }
-  }, [stopSpeech])
+  }, [flushResumeWaiters])
 
   // Auto-scroll transcript cleanly as new tokens stream in
   useEffect(() => {
@@ -403,7 +491,7 @@ export function LiveVoiceCopilotStage() {
     }
   }, [renderedTurns])
 
-  // Smooth 60fps acoustic waveform bar animation
+  // Real 60fps Web Audio FFT Waveform (falls back to gentle wave when muted, thinking, or headless)
   useEffect(() => {
     const prefersReduced =
       typeof window !== 'undefined' &&
@@ -415,33 +503,66 @@ export function LiveVoiceCopilotStage() {
 
     const animate = (time: number) => {
       const t = time * 0.0055
-      for (let i = 0; i < barCount; i++) {
-        const el = barsRef.current[i]
-        if (!el) continue
-        const centerBias = 1 - Math.abs(i - (barCount - 1) / 2) / (barCount / 2)
-        let amp = 0.14
-        if (!prefersReduced) {
-          if (wavePhase === 'customer' || wavePhase === 'ai') {
-            const wave =
-              Math.sin(t * 2.2 + i * 0.55) * 0.35 +
-              Math.cos(t * 3.7 - i * 0.35) * 0.25 +
-              0.42
-            amp = Math.max(0.14, Math.min(1, wave * (0.45 + centerBias * 0.65)))
-          } else if (wavePhase === 'thinking') {
-            const wave = Math.sin(t * 1.8 - i * 0.32) * 0.22 + 0.32
-            amp = Math.max(0.14, wave * (0.5 + centerBias * 0.45))
-          } else if (wavePhase === 'shield') {
-            const wave = Math.sin(t * 1.2 + i * 0.2) * 0.1 + 0.24
-            amp = Math.max(0.14, wave)
-          } else {
-            const wave = Math.sin(t * 0.7 + i * 0.28) * 0.05 + 0.15
-            amp = Math.max(0.12, wave * (0.65 + centerBias * 0.35))
-          }
-        } else {
-          amp = wavePhase === 'idle' ? 0.18 : 0.45 * (0.5 + centerBias * 0.5)
+      const state = playbackStateRef.current
+      const isActiveVoice =
+        state === 'playing' && (wavePhase === 'customer' || wavePhase === 'ai')
+      const canReadFft =
+        isActiveVoice &&
+        soundEnabledRef.current &&
+        !usingFallbackTimerRef.current &&
+        analyserRef.current !== null &&
+        freqDataRef.current !== null &&
+        !prefersReduced
+
+      if (canReadFft && analyserRef.current && freqDataRef.current) {
+        analyserRef.current.getByteFrequencyData(freqDataRef.current)
+        const freq = freqDataRef.current
+        const half = barCount / 2 // 16 symmetric bands from center outward
+        for (let i = 0; i < barCount; i++) {
+          const el = barsRef.current[i]
+          if (!el) continue
+          // Mirror active vocal bins (1..24) symmetrically from center outward
+          const distFromCenter = Math.abs(i - (barCount - 1) / 2) / half
+          const binIndex = Math.min(freq.length - 1, Math.max(1, Math.floor(distFromCenter * 20) + 1))
+          const neighborBin = Math.min(freq.length - 1, binIndex + 1)
+          const rawEnergy = (freq[binIndex] * 0.7 + freq[neighborBin] * 0.3) / 255
+          const shaped = Math.pow(rawEnergy, 0.82) * (1.05 - distFromCenter * 0.28)
+          const amp = Math.max(0.13, Math.min(1, 0.13 + shaped * 0.92))
+          el.style.transform = `scaleY(${amp.toFixed(3)})`
         }
-        el.style.transform = `scaleY(${amp.toFixed(3)})`
+      } else {
+        for (let i = 0; i < barCount; i++) {
+          const el = barsRef.current[i]
+          if (!el) continue
+          const centerBias = 1 - Math.abs(i - (barCount - 1) / 2) / (barCount / 2)
+          let amp = 0.14
+          if (state === 'paused') {
+            amp = 0.14 + centerBias * 0.04
+          } else if (!prefersReduced) {
+            if (isActiveVoice) {
+              // Gentle calm wave when muted or in headless fallback mode
+              const wave =
+                Math.sin(t * 1.9 + i * 0.48) * 0.24 +
+                Math.cos(t * 2.9 - i * 0.3) * 0.16 +
+                0.36
+              amp = Math.max(0.14, Math.min(0.88, wave * (0.45 + centerBias * 0.55)))
+            } else if (wavePhase === 'thinking' && state === 'playing') {
+              const wave = Math.sin(t * 1.8 - i * 0.32) * 0.2 + 0.3
+              amp = Math.max(0.14, wave * (0.5 + centerBias * 0.45))
+            } else if (wavePhase === 'shield') {
+              const wave = Math.sin(t * 1.2 + i * 0.2) * 0.09 + 0.22
+              amp = Math.max(0.14, wave)
+            } else {
+              const wave = Math.sin(t * 0.65 + i * 0.28) * 0.04 + 0.14
+              amp = Math.max(0.12, wave * (0.65 + centerBias * 0.35))
+            }
+          } else {
+            amp = state === 'playing' ? 0.36 * (0.5 + centerBias * 0.5) : 0.15
+          }
+          el.style.transform = `scaleY(${amp.toFixed(3)})`
+        }
       }
+
       rafId = window.requestAnimationFrame(animate)
     }
 
@@ -449,54 +570,58 @@ export function LiveVoiceCopilotStage() {
     return () => window.cancelAnimationFrame(rafId)
   }, [wavePhase])
 
-  const sleep = (ms: number) => new Promise((r) => window.setTimeout(r, ms))
+  // Pause-aware wait helper
+  const waitIfPaused = useCallback((runId: number) => {
+    if (!isPausedRef.current || runTokenRef.current !== runId) {
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      resumeResolversRef.current.push(resolve)
+    })
+  }, [])
 
-  const startLiveDemo = async (targetScenarioIdx = scenarioIdx) => {
-    resetState()
-    const currentRun = runTokenRef.current
-    const activeScenario = SCENARIOS[targetScenarioIdx]
-    const isCancelled = () => runTokenRef.current !== currentRun
+  // Pause-aware millisecond delay
+  const pausableSleep = useCallback(
+    async (totalMs: number, runId: number) => {
+      let elapsed = 0
+      const step = 40
+      while (elapsed < totalMs) {
+        if (runTokenRef.current !== runId) return
+        if (isPausedRef.current) {
+          await waitIfPaused(runId)
+          if (runTokenRef.current !== runId) return
+        }
+        const chunk = Math.min(step, totalMs - elapsed)
+        await new Promise<void>((r) => window.setTimeout(r, chunk))
+        if (!isPausedRef.current) {
+          elapsed += chunk
+        }
+      }
+    },
+    [waitIfPaused]
+  )
 
-    setIsPlaying(true)
-    setIsCompleted(false)
-    playCue('connect')
-    await sleep(320)
-    if (isCancelled()) return
-
-    for (const turn of activeScenario.turns) {
-      if (isCancelled()) return
-
-      setWavePhase(turn.speaker === 'CUSTOMER' ? 'customer' : 'ai')
-
-      // Insert turn placeholder
-      setRenderedTurns((prev) => [
-        ...prev,
-        {
-          id: turn.id,
-          speaker: turn.speaker,
-          streamedText: '',
-          isStreaming: true,
-          triggeredKeywords: [],
-        },
-      ])
-
-      // Start speech synthesis concurrently with token-by-token ASR streaming
-      const speechDonePromise = speakUtterance(turn.text, turn.speaker)
-
-      // Stream utterance token-by-token like LLM / real-time streaming ASR
+  // Play real cloned-voice MP3 synced character-by-character to audio.currentTime / duration
+  const playTurnAudioSynced = useCallback(
+    async (turn: DemoTurn, runId: number) => {
+      const meta = DEMO_AUDIO_META[turn.id]
       const chars = Array.from(turn.text)
-      let built = ''
       const firedKeys = new Set<string>()
+      let lastCharCount = -1
 
-      for (let i = 0; i < chars.length; i += 2) {
-        if (isCancelled()) return
-        built += chars.slice(i, i + 2).join('')
+      const pushProgress = (ratio: number) => {
+        if (runTokenRef.current !== runId) return
+        // Complete final token right before trailing room-tone silence (~94% of audio length)
+        const effective = ratio >= 1 ? 1 : Math.min(1, ratio / 0.94)
+        const charCount = Math.min(chars.length, Math.max(1, Math.floor(effective * chars.length)))
+        if (charCount === lastCharCount && ratio < 1) return
+        lastCharCount = charCount
 
-        // Detect newly completed keywords in real time!
+        const snapshot = chars.slice(0, charCount).join('')
         const newlyHit: string[] = []
         if (turn.keywords) {
           for (const kw of turn.keywords) {
-            if (!firedKeys.has(kw) && built.includes(kw)) {
+            if (!firedKeys.has(kw) && snapshot.includes(kw)) {
               firedKeys.add(kw)
               newlyHit.push(kw)
             }
@@ -507,7 +632,6 @@ export function LiveVoiceCopilotStage() {
           setDetectedKeywords((prev) => [...prev, ...newlyHit.filter((k) => !prev.includes(k))])
         }
 
-        const snapshot = built
         const hitList = Array.from(firedKeys)
         setRenderedTurns((prev) =>
           prev.map((item) =>
@@ -516,22 +640,163 @@ export function LiveVoiceCopilotStage() {
               : item
           )
         )
-
-        await sleep(turn.speaker === 'CUSTOMER' ? 78 : 66)
       }
 
-      if (isCancelled()) return
+      const { audio } = ensureAudioGraph()
+      const audioUrl = `${import.meta.env.BASE_URL}${meta.file}`
 
-      // Mark turn ASR finalized
+      let playedRealAudio = false
+      if (audio) {
+        try {
+          audio.pause()
+          audio.src = audioUrl
+          audio.currentTime = 0
+          audio.muted = !soundEnabledRef.current
+          audio.load()
+          await audio.play()
+          playedRealAudio = true
+          if (runTokenRef.current !== runId) {
+            audio.pause()
+            return
+          }
+          if (isPausedRef.current) {
+            audio.pause()
+          }
+        } catch {
+          playedRealAudio = false
+        }
+      }
+
+      if (runTokenRef.current !== runId) return
+
+      if (playedRealAudio && audio) {
+        usingFallbackTimerRef.current = false
+        await new Promise<void>((resolve) => {
+          let rafId = 0
+          let done = false
+
+          const finish = () => {
+            if (done) return
+            done = true
+            window.cancelAnimationFrame(rafId)
+            audio.removeEventListener('ended', onEnded)
+            audio.removeEventListener('error', onError)
+            activeTurnCleanupRef.current = null
+            resolve()
+          }
+
+          const onEnded = () => finish()
+          const onError = () => finish()
+
+          audio.addEventListener('ended', onEnded)
+          audio.addEventListener('error', onError)
+          activeTurnCleanupRef.current = finish
+
+          const syncFrame = () => {
+            if (done || runTokenRef.current !== runId) {
+              finish()
+              return
+            }
+            const durSec =
+              Number.isFinite(audio.duration) && audio.duration > 0
+                ? audio.duration
+                : meta.durationMs / 1000
+            const ratio = Math.min(1, Math.max(0, audio.currentTime / Math.max(0.2, durSec)))
+            pushProgress(ratio)
+            rafId = window.requestAnimationFrame(syncFrame)
+          }
+
+          rafId = window.requestAnimationFrame(syncFrame)
+        })
+      } else {
+        // Graceful fallback timer using verified meta.durationMs (e.g., headless environments)
+        usingFallbackTimerRef.current = true
+        await new Promise<void>((resolve) => {
+          let rafId = 0
+          let done = false
+          let elapsedMs = 0
+          let lastTs = performance.now()
+
+          const finish = () => {
+            if (done) return
+            done = true
+            window.cancelAnimationFrame(rafId)
+            activeTurnCleanupRef.current = null
+            resolve()
+          }
+
+          activeTurnCleanupRef.current = finish
+
+          const tick = (now: number) => {
+            if (done || runTokenRef.current !== runId) {
+              finish()
+              return
+            }
+            const delta = Math.min(120, Math.max(0, now - lastTs))
+            lastTs = now
+            if (!isPausedRef.current) {
+              elapsedMs += delta
+              const ratio = Math.min(1, elapsedMs / Math.max(300, meta.durationMs))
+              pushProgress(ratio)
+              if (elapsedMs >= meta.durationMs) {
+                finish()
+                return
+              }
+            }
+            rafId = window.requestAnimationFrame(tick)
+          }
+
+          rafId = window.requestAnimationFrame(tick)
+        })
+      }
+
+      if (runTokenRef.current !== runId) return
+
+      // Guarantee 100% of text + keywords revealed at end of turn
+      pushProgress(1)
       setRenderedTurns((prev) =>
         prev.map((item) => (item.id === turn.id ? { ...item, isStreaming: false } : item))
       )
+    },
+    [ensureAudioGraph, playCue]
+  )
 
-      // Wait for speech turn to wrap naturally (if sound is enabled)
-      await speechDonePromise
+  const startLiveDemo = async (targetScenarioIdx = scenarioIdx) => {
+    resetState()
+    ensureAudioGraph()
+    const currentRun = runTokenRef.current
+    const activeScenario = SCENARIOS[targetScenarioIdx]
+    const isCancelled = () => runTokenRef.current !== currentRun
+
+    setPlaybackState('playing')
+    playCue('connect')
+    await pausableSleep(280, currentRun)
+    if (isCancelled()) return
+
+    for (const turn of activeScenario.turns) {
+      if (isCancelled()) return
+      await waitIfPaused(currentRun)
       if (isCancelled()) return
 
-      // Live AI Strategy Brain reasoning & token streaming
+      const meta = DEMO_AUDIO_META[turn.id]
+      setWavePhase(turn.speaker === 'CUSTOMER' ? 'customer' : 'ai')
+
+      setRenderedTurns((prev) => [
+        ...prev,
+        {
+          id: turn.id,
+          speaker: turn.speaker,
+          voiceRole: meta.voiceRole,
+          streamedText: '',
+          isStreaming: true,
+          triggeredKeywords: [],
+        },
+      ])
+
+      await playTurnAudioSynced(turn, currentRun)
+      if (isCancelled()) return
+
+      // Live AI Strategy Brain update + token-by-token direction streaming
       if (turn.analysisUpdate) {
         const update = turn.analysisUpdate
         setWavePhase(update.identityStatus === 'blocked' ? 'shield' : 'thinking')
@@ -547,44 +812,81 @@ export function LiveVoiceCopilotStage() {
 
         playCue(update.cue)
 
-        // Token-stream AI strategic direction
         const dirChars = Array.from(update.strategyDirection)
         let dirBuilt = ''
         for (let i = 0; i < dirChars.length; i += 2) {
           if (isCancelled()) return
+          await waitIfPaused(currentRun)
+          if (isCancelled()) return
           dirBuilt += dirChars.slice(i, i + 2).join('')
           setStrategyText(dirBuilt)
-          await sleep(36)
+          await pausableSleep(32, currentRun)
         }
         if (isCancelled()) return
         setStrategyStreaming(false)
 
-        // Stagger reveal concise strategy cards
         for (const card of update.strategyCards) {
           if (isCancelled()) return
+          await waitIfPaused(currentRun)
+          if (isCancelled()) return
           setStrategyCards((prev) => [...prev, card])
-          await sleep(220)
+          await pausableSleep(180, currentRun)
         }
 
-        await sleep(620)
+        await pausableSleep(650, currentRun)
       } else {
-        await sleep(420)
+        await pausableSleep(650, currentRun)
       }
     }
 
     if (!isCancelled()) {
       setWavePhase(activeScenario.id === 'privacy-lock' ? 'shield' : 'idle')
-      setIsPlaying(false)
-      setIsCompleted(true)
+      setPlaybackState('completed')
     }
   }
 
+  const handlePause = () => {
+    if (playbackState !== 'playing') return
+    isPausedRef.current = true
+    setPlaybackState('paused')
+    if (audioRef.current && !usingFallbackTimerRef.current) {
+      try {
+        audioRef.current.pause()
+      } catch {
+        // Ignore pause error
+      }
+    }
+  }
+
+  const handleResume = () => {
+    if (playbackState !== 'paused') return
+    isPausedRef.current = false
+    setPlaybackState('playing')
+    flushResumeWaiters()
+    if (audioRef.current && !usingFallbackTimerRef.current) {
+      const { ctx } = ensureAudioGraph()
+      if (ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {})
+      }
+      audioRef.current.muted = !soundEnabledRef.current
+      if (audioRef.current.paused && !audioRef.current.ended && audioRef.current.src) {
+        void audioRef.current.play().catch(() => {
+          // Graceful fallback if play cannot resume
+        })
+      }
+    }
+  }
+
+  // Live mute/unmute mid-sentence without restarting playback
   const toggleSound = () => {
     const next = !soundEnabled
     setSoundEnabled(next)
     soundEnabledRef.current = next
-    if (!next) {
-      stopSpeech()
+    if (audioRef.current) {
+      audioRef.current.muted = !next
+    }
+    if (next && audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      void audioCtxRef.current.resume().catch(() => {})
     }
   }
 
@@ -605,46 +907,55 @@ export function LiveVoiceCopilotStage() {
             : 'bg-slate-600'
 
   const waveStatusText =
-    wavePhase === 'customer'
-      ? '客户语音输入 · 实时流式 ASR 转写中'
-      : wavePhase === 'ai'
-        ? 'ORIVEX AI 语音播报中'
-        : wavePhase === 'thinking'
-          ? 'ORIVEX SLM 毫秒级意愿定位与策略推演中...'
-          : wavePhase === 'shield'
-            ? '未核身零披露硬锁已生效 · 安全拦截'
-            : isCompleted
-              ? '实时演练已完成 · 可切换场景再次体验'
-              : '就绪 · 点击「开始实时演练」体验有声流式交互'
+    playbackState === 'paused'
+      ? '演练已暂停 · 点击「继续演练」从当前位置恢复原声'
+      : wavePhase === 'customer'
+        ? '模拟客户真人原声输入 · 音画同步实时 ASR 转写中'
+        : wavePhase === 'ai'
+          ? 'ORIVEX AI 克隆原声播报中 · 24kHz 实时频谱'
+          : wavePhase === 'thinking'
+            ? 'ORIVEX SLM 毫秒级意愿定位与策略推演中...'
+            : wavePhase === 'shield'
+              ? '未核身零披露硬锁已生效 · 安全拦截'
+              : playbackState === 'completed'
+                ? '真人原声演练已完成 · 可切换场景再次体验'
+                : '就绪 · 点击「开始原声演练」体验 24kHz 真人克隆音色与实时策略脑'
 
   return (
     <div className="rounded-3xl border border-white/12 bg-[#070C18] overflow-hidden shadow-[0_32px_96px_-32px_rgba(0,0,0,0.9)]">
       {/* Top Minimal Keynote Control Bar */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-white/10 px-6 py-5 bg-white/[0.02]">
-        {/* 2-Scenario Switcher */}
-        <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="实时演练场景">
-          {SCENARIOS.map((sc, idx) => {
-            const active = idx === scenarioIdx
-            return (
-              <button
-                key={sc.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => handleSelectScenario(idx)}
-                className={`rounded-full px-4 py-2 text-xs sm:text-sm font-semibold transition-colors duration-150 cursor-pointer ${
-                  active
-                    ? 'bg-white text-[#04070F]'
-                    : 'bg-white/[0.06] text-slate-300 hover:bg-white/12 hover:text-white'
-                }`}
-              >
-                {sc.shortTitle}
-              </button>
-            )
-          })}
+        {/* Left: 2-Scenario Switcher + Understated Cloned Voice Badge */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="实时演练场景">
+            {SCENARIOS.map((sc, idx) => {
+              const active = idx === scenarioIdx
+              return (
+                <button
+                  key={sc.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => handleSelectScenario(idx)}
+                  className={`rounded-full px-4 py-2 text-xs sm:text-sm font-semibold transition-colors duration-150 cursor-pointer ${
+                    active
+                      ? 'bg-white text-[#04070F]'
+                      : 'bg-white/[0.06] text-slate-300 hover:bg-white/12 hover:text-white'
+                  }`}
+                >
+                  {sc.shortTitle}
+                </button>
+              )
+            })}
+          </div>
+
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#22D3EE]/30 bg-[#22D3EE]/[0.08] px-3 py-1 text-[11px] font-medium text-[#67E8F9] whitespace-nowrap">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#22D3EE]" aria-hidden="true" />
+            <span>ORIVEX 音色克隆 · 24kHz 真人原声</span>
+          </span>
         </div>
 
-        {/* Play / Mute / Reset Controls */}
+        {/* Right: Audio Toggle / Play-Pause-Resume / Reset Controls */}
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
@@ -656,17 +967,26 @@ export function LiveVoiceCopilotStage() {
             }`}
           >
             {soundEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
-            <span>{soundEnabled ? '开启有声演练' : '静音模式'}</span>
+            <span>{soundEnabled ? '开启原声演练' : '静音模式'}</span>
           </button>
 
-          {isPlaying ? (
+          {playbackState === 'playing' ? (
             <button
               type="button"
-              onClick={resetState}
-              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.08] px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-white/15 cursor-pointer"
+              onClick={handlePause}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-white/15 cursor-pointer"
             >
               <Pause className="h-3.5 w-3.5" />
-              <span>停止演练</span>
+              <span>暂停演练</span>
+            </button>
+          ) : playbackState === 'paused' ? (
+            <button
+              type="button"
+              onClick={handleResume}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#2563EB] px-5 py-2 text-xs sm:text-sm font-semibold text-white shadow-[0_8px_24px_-8px_rgba(37,99,235,0.8)] transition-colors hover:bg-[#1D4ED8] cursor-pointer"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              <span>继续演练</span>
             </button>
           ) : (
             <button
@@ -675,11 +995,11 @@ export function LiveVoiceCopilotStage() {
               className="inline-flex items-center gap-1.5 rounded-full bg-[#2563EB] px-5 py-2 text-xs sm:text-sm font-semibold text-white shadow-[0_8px_24px_-8px_rgba(37,99,235,0.8)] transition-colors hover:bg-[#1D4ED8] cursor-pointer"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
-              <span>{isCompleted ? '重新实时演练' : '开始实时演练'}</span>
+              <span>{playbackState === 'completed' ? '重新原声演练' : '开始原声演练'}</span>
             </button>
           )}
 
-          {(renderedTurns.length > 0 || isCompleted) && !isPlaying && (
+          {playbackState !== 'idle' && (
             <button
               type="button"
               onClick={resetState}
@@ -693,18 +1013,20 @@ export function LiveVoiceCopilotStage() {
         </div>
       </div>
 
-      {/* Live 60fps Acoustic Waveform Ribbon */}
+      {/* Live 60fps Real FFT Acoustic Waveform Ribbon */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/10 bg-[#04070F]/80 px-6 py-4">
         <div className="flex items-center gap-3 min-w-0">
           <AudioWaveform
             className={`h-4 w-4 shrink-0 ${
-              wavePhase === 'customer'
-                ? 'text-[#22D3EE]'
-                : wavePhase === 'ai'
-                  ? 'text-[#3B82F6]'
-                  : wavePhase === 'shield'
-                    ? 'text-emerald-400'
-                    : 'text-slate-400'
+              playbackState === 'paused'
+                ? 'text-slate-400'
+                : wavePhase === 'customer'
+                  ? 'text-[#22D3EE]'
+                  : wavePhase === 'ai'
+                    ? 'text-[#3B82F6]'
+                    : wavePhase === 'shield'
+                      ? 'text-emerald-400'
+                      : 'text-slate-400'
             }`}
           />
           <span className="text-xs sm:text-sm font-medium text-slate-200 truncate">
@@ -712,7 +1034,7 @@ export function LiveVoiceCopilotStage() {
           </span>
         </div>
 
-        {/* 32-Bar Real-Time Voice Waveform */}
+        {/* 32-Bar Real-Time FFT Voice Waveform */}
         <div className="flex items-center gap-[3px] h-8 shrink-0" aria-hidden="true">
           {Array.from({ length: 32 }).map((_, idx) => (
             <div
@@ -721,7 +1043,7 @@ export function LiveVoiceCopilotStage() {
                 barsRef.current[idx] = el
               }}
               className={`w-[3px] h-7 rounded-full origin-center transition-colors duration-200 ${waveColorClass}`}
-              style={{ transform: 'scaleY(0.16)' }}
+              style={{ transform: 'scaleY(0.14)' }}
             />
           ))}
         </div>
@@ -729,9 +1051,9 @@ export function LiveVoiceCopilotStage() {
 
       {/* Main Split: Left Live Streaming ASR Transcript | Right AI Strategy Brain */}
       <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-white/10">
-        {/* Left: Live Token-by-Token Streaming ASR Stage */}
-        <div className="lg:col-span-6 p-6 sm:p-7 flex flex-col justify-between min-h-[420px]">
-          <div className="flex items-center justify-between gap-2 mb-4">
+        {/* Left: Live Audio-Synced Streaming ASR Stage */}
+        <div className="lg:col-span-6 p-6 sm:p-7 flex flex-col justify-between min-h-[430px]">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
             <div className="text-xs font-semibold tracking-wider text-slate-400 uppercase">
               实时双声道流式 ASR
             </div>
@@ -752,7 +1074,7 @@ export function LiveVoiceCopilotStage() {
                 onClick={() => void startLiveDemo(scenarioIdx)}
                 className="rounded-full bg-[#2563EB] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#1D4ED8] transition-colors cursor-pointer"
               >
-                ▶ 点击开启有声实时演练
+                ▶ 点击开启 24kHz 真人原声演练
               </button>
             </div>
           ) : (
@@ -771,20 +1093,25 @@ export function LiveVoiceCopilotStage() {
                         : 'border-white/10 bg-white/[0.03]'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <span
-                        className={`text-xs font-semibold ${
-                          isCustomer ? 'text-[#22D3EE]' : 'text-[#60A5FA]'
-                        }`}
-                      >
-                        {isCustomer ? '模拟客户（实时 ASR）' : 'ORIVEX AI 外呼引擎'}
-                      </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`text-xs font-semibold ${
+                            isCustomer ? 'text-[#22D3EE]' : 'text-[#60A5FA]'
+                          }`}
+                        >
+                          {isCustomer ? '模拟客户（实时 ASR）' : 'ORIVEX AI 外呼引擎'}
+                        </span>
+                        <span className="rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-400">
+                          {turn.voiceRole}
+                        </span>
+                      </div>
                       <span
                         className={`text-[11px] font-medium ${
                           turn.isStreaming ? 'text-[#22D3EE]' : 'text-slate-500'
                         }`}
                       >
-                        {turn.isStreaming ? '转写流式输出中...' : 'ASR 已定稿'}
+                        {turn.isStreaming ? '原声同步转写中...' : 'ASR 已定稿'}
                       </span>
                     </div>
                     <p className="text-[15px] leading-[1.75] text-slate-100">
@@ -845,7 +1172,6 @@ export function LiveVoiceCopilotStage() {
 
             {/* Live Intent / Identity / Emotion Radar */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              {/* Willingness Meter */}
               <div className="rounded-2xl border border-white/10 bg-white/[0.025] p-4 space-y-2.5">
                 <div className="text-xs text-slate-400">客户还款意愿</div>
                 <div className="text-lg font-bold text-white tabular-nums">{willingnessLabel}</div>
@@ -861,7 +1187,6 @@ export function LiveVoiceCopilotStage() {
                 </div>
               </div>
 
-              {/* Identity Gate */}
               <div className="rounded-2xl border border-white/10 bg-white/[0.025] p-4 space-y-2">
                 <div className="text-xs text-slate-400">身份核验门禁</div>
                 <div
@@ -882,7 +1207,6 @@ export function LiveVoiceCopilotStage() {
                 </div>
               </div>
 
-              {/* Emotion & Risk */}
               <div className="rounded-2xl border border-white/10 bg-white/[0.025] p-4 space-y-2">
                 <div className="text-xs text-slate-400">情绪与投诉风险</div>
                 <div
